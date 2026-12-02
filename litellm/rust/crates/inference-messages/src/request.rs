@@ -41,6 +41,7 @@ use litellm_llms::base_llm::{
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
 };
+use litellm_llms::prompt_cache;
 use litellm_llms_types::{
     formats::messages::{MessagesOptionalParams, MessagesRequest, Speed},
     headers::ProviderSpecificHeaders,
@@ -349,8 +350,12 @@ struct TransformInputs<'a> {
 type RequestTransform = fn(MessagesRequest, &TransformInputs<'_>) -> Result<MessagesRequest, Error>;
 
 /// The edits a request takes before it is logged, in Python's handler order.
-const REQUEST_TRANSFORMS: [RequestTransform; 3] =
-    [normalize, drop_top_level_params, gate_optional_params];
+const REQUEST_TRANSFORMS: [RequestTransform; 4] = [
+    normalize,
+    inject_cache_points,
+    drop_top_level_params,
+    gate_optional_params,
+];
 
 fn apply_request_transforms(
     request: MessagesRequest,
@@ -369,6 +374,16 @@ fn normalize(
         .provider
         .config()
         .shape_request(request, inputs.call_config.settings.shape_options())?)
+}
+
+fn inject_cache_points(
+    request: MessagesRequest,
+    inputs: &TransformInputs<'_>,
+) -> Result<MessagesRequest, Error> {
+    Ok(prompt_cache::place_messages(
+        request,
+        &inputs.call_config.cache_points,
+    ))
 }
 
 fn drop_top_level_params(
