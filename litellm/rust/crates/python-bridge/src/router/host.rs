@@ -24,7 +24,7 @@ use litellm_router_core::{
     Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Deployment,
     DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
     Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
-    SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
+    SecretRef, SelectStage, Served, ThreadRandomness, TokensUsed, UsageCounts, UsageWindow,
     build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
     model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
 };
@@ -361,12 +361,12 @@ pub(crate) enum HostCallResponse {
     /// The attempt is ready to send, or its failure while it was readied.
     Prepared(Result<(), AttemptError>),
     Released,
-    /// The attempt's total tokens, or its failure.
-    Attempt(Result<u64, AttemptError>),
+    /// The tokens the attempt's answer used, or its failure.
+    Attempt(Result<TokensUsed, AttemptError>),
     /// A successful attempt whose response the provider blocked, or a stream whose outcome the
     /// host reports when it ends (`deferred`), with its tokens.
     Served {
-        total_tokens: u64,
+        used: TokensUsed,
         blocked: Option<Blocked>,
         deferred: bool,
         tracks_usage: Option<bool>,
@@ -938,19 +938,19 @@ impl RouterHost for PythonRouterHost {
             match call_host(attempt_call(attempt, AttemptPhase::Send)).await {
                 HostCallResponse::Attempt(result) => (result, None, false, None),
                 HostCallResponse::Served {
-                    total_tokens,
+                    used,
                     blocked,
                     deferred,
                     tracks_usage,
-                } => (Ok(total_tokens), blocked, deferred, tracks_usage),
+                } => (Ok(used), blocked, deferred, tracks_usage),
                 _ => unreachable!("{CHECKED}"),
             };
         result
-            .map(|total_tokens| Served {
+            .map(|used| Served {
                 blocked,
                 deferred,
                 tracks_usage,
-                ..Served::new((), total_tokens)
+                ..Served::new((), used)
             })
             .map_err(|facts| AttemptFailure::Failed { facts, raised: () })
     }
@@ -1488,13 +1488,14 @@ mod tests {
             panic!("the call should start with an attempt");
         };
         assert_eq!(model_group, "primary");
-        let Step::Done(Finish::Call(response)) =
-            store.resume(&mut driver, Some(HostCallResponse::Attempt(Ok(12))))
-        else {
+        let Step::Done(Finish::Call(response)) = store.resume(
+            &mut driver,
+            Some(HostCallResponse::Attempt(Ok(TokensUsed { total: 12 }))),
+        ) else {
             panic!("a successful attempt should finish the call");
         };
         assert_eq!(response.deployment_id, deployment_id);
-        assert_eq!(response.output.total_tokens, 12);
+        assert_eq!(response.output.used, TokensUsed { total: 12 });
         assert_eq!(
             (response.attempted_retries, response.attempted_fallbacks),
             (0, 0)
@@ -1539,9 +1540,10 @@ mod tests {
             matches!(step, Step::HostCall(HostCall::Attempt { retry: 1, .. })),
             "expected the retry, got {step:?}"
         );
-        let Step::Done(Finish::Call(response)) =
-            store.resume(&mut driver, Some(HostCallResponse::Attempt(Ok(1))))
-        else {
+        let Step::Done(Finish::Call(response)) = store.resume(
+            &mut driver,
+            Some(HostCallResponse::Attempt(Ok(TokensUsed { total: 1 }))),
+        ) else {
             panic!("the retry should finish the call");
         };
         assert_eq!(response.attempted_retries, 1);
@@ -1588,7 +1590,7 @@ mod tests {
     /// usage) through the host's cache.
     #[rstest]
     #[case::failure(rate_limited())]
-    #[case::success(HostCallResponse::Attempt(Ok(7)))]
+    #[case::success(HostCallResponse::Attempt(Ok(TokensUsed { total: 7 })))]
     fn attempt_outcomes_are_recorded_by_the_core(#[case] outcome: HostCallResponse) {
         let tracked = |id: &str| {
             json!({
@@ -1652,9 +1654,10 @@ mod tests {
             "the hop routes its target in the metadata"
         );
         assert!(shape.is_fallback && shape.drops_mock_timeout);
-        let Step::Done(Finish::Call(response)) =
-            store.resume(&mut driver, Some(HostCallResponse::Attempt(Ok(3))))
-        else {
+        let Step::Done(Finish::Call(response)) = store.resume(
+            &mut driver,
+            Some(HostCallResponse::Attempt(Ok(TokensUsed { total: 3 }))),
+        ) else {
             panic!("the fallback should finish the call");
         };
         assert_eq!(response.model_group, "backup");
@@ -1700,7 +1703,10 @@ mod tests {
         assert!(error.is_request(), "{error}");
         assert_eq!(driver.pending_call().map(HostCall::kind), Some(expected));
         assert!(matches!(
-            store.resume(&mut driver, Some(HostCallResponse::Attempt(Ok(1)))),
+            store.resume(
+                &mut driver,
+                Some(HostCallResponse::Attempt(Ok(TokensUsed { total: 1 })))
+            ),
             Step::Done(_)
         ));
     }
