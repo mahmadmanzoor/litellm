@@ -25,7 +25,10 @@ impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
     type Row = LoweredRow;
 
     fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        let row = self.table.fields(key)?;
+        let Some(row) = self.table.fields(key) else {
+            let rule = self.context.rules.matching(key)?;
+            return Some(Arc::new(LoweredRow::lower(Arc::new(rule), provider)));
+        };
         let found = ModelInfoOf::Row(Found {
             key: key.to_owned(),
             provider: Some(provider.to_owned()),
