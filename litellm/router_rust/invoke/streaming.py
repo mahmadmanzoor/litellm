@@ -80,7 +80,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
-from litellm.router_rust.reply_usage import TokensUsed, reply_tokens, usage_tokens
+from litellm.router_rust.reply_usage import IoUsage, TokensUsed, reply_tokens, usage_tokens
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
 from litellm.types.utils import CostBreakdown, ModelResponseStream, Usage
@@ -145,6 +145,8 @@ class StreamAttempt:
     # attempt's failure blocks this one's report, the stream's own log of its failure does not.
     failure_logged_before: frozenset[str] = frozenset()
     counted_tokens: int = 0
+    # What router-core reserved from the deployment's io token windows, settled when the stream ends.
+    io_reservation: object = None
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
     caller_key_origin: str | None = None
     outcome_reported: bool = False
@@ -253,20 +255,26 @@ class StreamAttempt:
         return True
 
     def report_success(self, used: TokensUsed | None, last: object = None) -> None:
-        """The stream ended having ``used`` tokens: count its success and the tokens the attempt did not
-        count, and re-pin the session on ``last``, the stream's final item (``deployment_callback_on_success``),
-        in the background."""
+        """The stream ended having ``used`` tokens: settle its io token reservation on their split, count
+        its success and the tokens the attempt did not count, and re-pin the session on ``last``, the
+        stream's final item (``deployment_callback_on_success``), in the background."""
         if self._claim():
+            if self.io_reservation is not None:
+                _record_in_background(self.core.settle_io(self.io_reservation, _io_split(used)))
             _record_in_background(
                 self.core.report_stream_success(self.logged(), last, used, self._callbacks(sync=False))
             )
 
     def report_failure(self, error: BaseException) -> None:
-        """The stream failed after it opened: count the failure, cool down by the rules and count one
-        more request (``async_deployment_callback_on_failure``), in the background. A logging object
-        shared with an earlier failure blocks it, read when the wrapper took the stream: the stream's own
-        failure log marks the same object before this runs."""
-        if self._claim() and "async_failure" not in self.failure_logged_before:
+        """The stream failed after it opened: hand back its io token reservation, count the failure,
+        cool down by the rules and count one more request (``async_deployment_callback_on_failure``),
+        in the background. A logging object shared with an earlier failure blocks the count, read when
+        the wrapper took the stream: the stream's own failure log marks the same object before this runs."""
+        if not self._claim():
+            return
+        if self.io_reservation is not None:
+            _record_in_background(self.core.settle_io(self.io_reservation, (0, 0)))
+        if "async_failure" not in self.failure_logged_before:
             self.failure_recording = _record_in_background(
                 self.core.report_stream_failure(
                     self.failure_logged(error), self._callbacks(sync=False), sent=self.request
@@ -288,16 +296,25 @@ class StreamAttempt:
         )
 
     def report_success_sync(self, used: TokensUsed | None) -> None:
-        """A sync stream ended having ``used`` tokens: a sync call's success callback counts the success
-        alone, and the core's checks settle the tokens."""
+        """A sync stream ended having ``used`` tokens: its io token reservation settles on their split, a
+        sync call's success callback counts the success alone, and the core's checks settle the tokens."""
         if self._claim():
+            reservation: Final = self.io_reservation
+            if reservation is not None:
+                _record_now(lambda: self.core.settle_io_sync(reservation, _io_split(used)))
             _record_now(
                 lambda: self.core.report_stream_success_sync(self.logged(), self._callbacks(sync=True), used)
             )
 
     def report_failure_sync(self, error: BaseException) -> None:
-        """A sync stream failed after it opened: counted and cooled down, with no request counted."""
-        if self._claim() and "sync_failure" not in self.failure_logged_before:
+        """A sync stream failed after it opened: its io token reservation goes back, and the failure is
+        counted and cooled down, with no request counted."""
+        if not self._claim():
+            return
+        reservation: Final = self.io_reservation
+        if reservation is not None:
+            _record_now(lambda: self.core.settle_io_sync(reservation, (0, 0)))
+        if "sync_failure" not in self.failure_logged_before:
             logged: Final = self.failure_logged(error)
             _record_now(
                 lambda: self.core.report_stream_failure_sync(logged, self._callbacks(sync=True), sent=self.request)
@@ -389,6 +406,10 @@ def _reported(
     attempt.report_success_sync(used(last))
 
 
+def _io_split(used: TokensUsed | None) -> tuple[int, int] | None:
+    return None if used is None or used.io is None else (used.io.input, used.io.output)
+
+
 def _chat_tokens_used(last: object) -> TokensUsed | None:
     """The tokens a finished chat stream used: its usage chunk's, else the final usage its last chunk's
     hidden params carry once the stream assembled its response."""
@@ -444,8 +465,14 @@ class _AnthropicStreamUsage:
             self._output = output
 
     def used(self, _last: object = None) -> TokensUsed | None:
-        total: Final = sum(self._prompt.values()) + self._output
-        return TokensUsed(total=total) if total else None
+        """Every token for the total, and for the io split the input itpm counts (cache writes included,
+        cache reads not) and the output."""
+        if not self._prompt and not self._output:
+            return None
+        billable: Final = self._prompt.get("input_tokens", 0) + self._prompt.get("cache_creation_input_tokens", 0)
+        return TokensUsed(
+            total=sum(self._prompt.values()) + self._output, io=IoUsage(input=billable, output=self._output)
+        )
 
 
 # --- the first chunk ----------------------------------------------------------------------------
