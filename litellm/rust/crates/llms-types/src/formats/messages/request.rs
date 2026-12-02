@@ -136,6 +136,17 @@ impl ContentBlock {
     }
 }
 
+/// How long a prompt cache entry lives, shortest first, so a prompt's breakpoints may only
+/// shorten along it.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, PartialOrd, Ord)]
+pub enum CacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct CacheControl {
@@ -144,9 +155,9 @@ pub struct CacheControl {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::recognized::null_or_known"
+        deserialize_with = "crate::recognized::present"
     )]
-    pub ttl: Option<Recognized<String>>,
+    pub ttl: Option<Recognized<CacheTtl>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(flatten)]
@@ -454,7 +465,7 @@ pub struct MessagesOptionalParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<Value>,
+    pub cache_control: Option<Recognized<CacheControl>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safeguards: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

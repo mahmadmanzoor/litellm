@@ -230,6 +230,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         drop_params: _,
         aws_bedrock_project_id: _,
         claude_platform: _,
+        cache_control_injection_points,
         api_key,
         api_base,
         timeout,
@@ -262,6 +263,10 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         (
             "request_timeout",
             is_no_seconds(extra.get("request_timeout")),
+        ),
+        (
+            "cache_control_injection_points",
+            cache_control_injection_points.is_some(),
         ),
     ]
     .into_iter()
